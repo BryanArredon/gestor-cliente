@@ -1,7 +1,11 @@
 package com.mx.cbtis.gestor.controller;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -15,9 +19,11 @@ import java.util.List;
 import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.http.MediaType;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
@@ -32,6 +38,8 @@ class UsuarioControllerTest {
 
 	@MockitoBean
 	private UsuarioRepository usuariotable;
+
+	private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
 
 	@Test
 	void buscarUsuarioExistente() throws Exception {
@@ -58,8 +66,9 @@ class UsuarioControllerTest {
 
 	@Test
 	void loginCorrectoDevuelveUsuario() throws Exception {
-		Usuario usuario = new Usuario(1, "Juan", "juan@correo.com", "1234", "admin", "img.png");
-		when(usuariotable.findByCorreoPass("juan@correo.com", "1234")).thenReturn(Optional.of(usuario));
+		String hashedPassword = passwordEncoder.encode("1234");
+		Usuario usuario = new Usuario(1, "Juan", "juan@correo.com", hashedPassword, "admin", "img.png");
+		when(usuariotable.findByCorreo("juan@correo.com")).thenReturn(Optional.of(usuario));
 
 		mockMvc.perform(post("/getUsuarioLogin")
 						.contentType(MediaType.APPLICATION_JSON)
@@ -71,7 +80,9 @@ class UsuarioControllerTest {
 
 	@Test
 	void loginIncorrectoDevuelveMarca000() throws Exception {
-		when(usuariotable.findByCorreoPass("juan@correo.com", "mala")).thenReturn(Optional.empty());
+		String hashedPassword = passwordEncoder.encode("1234");
+		Usuario usuario = new Usuario(1, "Juan", "juan@correo.com", hashedPassword, "admin", "img.png");
+		when(usuariotable.findByCorreo("juan@correo.com")).thenReturn(Optional.of(usuario));
 
 		mockMvc.perform(post("/getUsuarioLogin")
 						.contentType(MediaType.APPLICATION_JSON)
@@ -81,9 +92,31 @@ class UsuarioControllerTest {
 	}
 
 	@Test
-	void addUsuarioGuardaYDevuelve1() throws Exception {
+	void loginUsuarioNoEncontradoDevuelveMarca000() throws Exception {
+		when(usuariotable.findByCorreo("noexiste@correo.com")).thenReturn(Optional.empty());
+
+		mockMvc.perform(post("/getUsuarioLogin")
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("{\"correo_electronico\":\"noexiste@correo.com\",\"contrasena\":\"1234\"}"))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.nombre").value("000"));
+	}
+
+	@Test
+	void loginContrasenaNulaDevuelveMarca000() throws Exception {
+		mockMvc.perform(post("/getUsuarioLogin")
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("{\"correo_electronico\":\"juan@correo.com\"}"))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.nombre").value("000"));
+
+		verify(usuariotable, never()).findByCorreo(any());
+	}
+
+	@Test
+	void addUsuarioGuardaHasheandoContrasenaYDevuelve1() throws Exception {
 		when(usuariotable.save(any(Usuario.class)))
-				.thenReturn(new Usuario(1, "Juan", "juan@correo.com", "1234", "admin", "img.png"));
+				.thenReturn(new Usuario(1, "Juan", "juan@correo.com", "hashed", "admin", "img.png"));
 
 		mockMvc.perform(post("/addUsuario")
 						.contentType(MediaType.APPLICATION_JSON)
@@ -92,7 +125,30 @@ class UsuarioControllerTest {
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$").value(1));
 
-		verify(usuariotable, times(1)).save(any(Usuario.class));
+		ArgumentCaptor<Usuario> captor = ArgumentCaptor.forClass(Usuario.class);
+		verify(usuariotable, times(1)).save(captor.capture());
+		String savedPassword = captor.getValue().getContrasena();
+		assertNotEquals("1234", savedPassword);
+		assertTrue(savedPassword.startsWith("$2a$") || savedPassword.startsWith("$2b$") || savedPassword.startsWith("$2y$"));
+		assertTrue(passwordEncoder.matches("1234", savedPassword));
+	}
+
+	@Test
+	void addUsuarioNoDobleHasheaContrasenaYaHasheada() throws Exception {
+		String alreadyHashed = passwordEncoder.encode("1234");
+		when(usuariotable.save(any(Usuario.class)))
+				.thenReturn(new Usuario(1, "Juan", "juan@correo.com", alreadyHashed, "admin", "img.png"));
+
+		mockMvc.perform(post("/addUsuario")
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("{\"nombre\":\"Juan\",\"correo_electronico\":\"juan@correo.com\","
+								+ "\"contrasena\":\"" + alreadyHashed + "\",\"rol\":\"admin\",\"imagen_usuario\":\"img.png\"}"))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$").value(1));
+
+		ArgumentCaptor<Usuario> captor = ArgumentCaptor.forClass(Usuario.class);
+		verify(usuariotable, times(1)).save(captor.capture());
+		assertEquals(alreadyHashed, captor.getValue().getContrasena());
 	}
 
 	@Test
@@ -107,6 +163,24 @@ class UsuarioControllerTest {
 				.andExpect(jsonPath("$").value(1));
 
 		verify(usuariotable, times(1)).save(any(Usuario.class));
+	}
+
+	@Test
+	void updateUsuarioConNuevaContrasenaLaHashea() throws Exception {
+		when(usuariotable.save(any(Usuario.class)))
+				.thenReturn(new Usuario(1, "Juan Editado", "juan@correo.com", "hashed", "user", "img.png"));
+
+		mockMvc.perform(post("/updateUsuario")
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("{\"id_usuario\":1,\"nombre\":\"Juan Editado\",\"contrasena\":\"nueva123\"}"))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$").value(1));
+
+		ArgumentCaptor<Usuario> captor = ArgumentCaptor.forClass(Usuario.class);
+		verify(usuariotable, times(1)).save(captor.capture());
+		String savedPassword = captor.getValue().getContrasena();
+		assertNotEquals("nueva123", savedPassword);
+		assertTrue(passwordEncoder.matches("nueva123", savedPassword));
 	}
 
 	@Test

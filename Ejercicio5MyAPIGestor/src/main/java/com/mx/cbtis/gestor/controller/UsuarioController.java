@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Optional;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -20,22 +21,27 @@ public class UsuarioController {
 	
 	@Autowired
 	UsuarioRepository usuariotable;
-	
+
+	private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
+
 	@PostMapping("/getUsuarioLogin")
 	public Usuario getUsuarioLogin(@RequestBody Usuario userParam) {
-		
-		Optional<Usuario> optionaluser = usuariotable.findByCorreoPass(
-				userParam.getCorreo_electronico(),
-				userParam.getContrasena());
-		
 		Usuario user = new Usuario();
-		
-		if(optionaluser.isPresent()) {
+		if (userParam == null || userParam.getCorreo_electronico() == null || userParam.getContrasena() == null) {
+			user.setNombre("000");
+			return user;
+		}
+
+		Optional<Usuario> optionaluser = usuariotable.findByCorreo(userParam.getCorreo_electronico());
+
+		if (optionaluser.isPresent()
+				&& optionaluser.get().getContrasena() != null
+				&& passwordEncoder.matches(userParam.getContrasena(), optionaluser.get().getContrasena())) {
 			user = optionaluser.get();
-		}else {
+		} else {
 			user.setNombre("000");
 		}
-		
+
 		return user;
 	}
 	
@@ -55,7 +61,8 @@ public class UsuarioController {
 	@PostMapping("/addUsuario")
 	public int addUsuario(@RequestBody Usuario usuario) {
 		int flag = 0;
-		if(!usuario.equals(null)) {
+		if(usuario != null) {
+			hashPasswordIfNeeded(usuario);
 			usuariotable.save(usuario);
 			flag = 1;
 		}
@@ -66,12 +73,24 @@ public class UsuarioController {
 	@PostMapping("/updateUsuario")
 	public int updateUsuario(@RequestBody Usuario usuario) {
 		int flag = 0;
-		if(!usuario.equals(null)) {
+		if(usuario != null) {
+			hashPasswordIfNeeded(usuario);
 			usuariotable.save(usuario);
 			flag = 1;
 		}
 		
 		return flag;
+	}
+
+	private void hashPasswordIfNeeded(Usuario usuario) {
+		String raw = usuario.getContrasena();
+		if (raw != null && !raw.isEmpty() && !isBcryptHash(raw)) {
+			usuario.setContrasena(passwordEncoder.encode(raw));
+		}
+	}
+
+	private boolean isBcryptHash(String value) {
+		return value.startsWith("$2a$") || value.startsWith("$2b$") || value.startsWith("$2y$");
 	}
 	
 	@DeleteMapping("/deleteUsuario")
