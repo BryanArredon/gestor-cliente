@@ -4,7 +4,7 @@ environment = "prod"
 owner = "bryane"
 
 [spec]
-image = "bryanarrendon/adminbryandev:gestor-api-v1.0.0-sha-571e107"
+image = "bryanarrendon/adminbryandev:gestor-api-v1.1.0-sha-4051453"
 container_port = 8082
 depends_on = ["postgres"]
 
