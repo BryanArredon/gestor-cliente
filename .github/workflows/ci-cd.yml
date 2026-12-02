@@ -1,0 +1,205 @@
+name: CI/CD plataforma gestor
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version semver del despliegue
+        required: false
+        default: v1.2.0
+      load_test:
+        description: Ejecutar prueba k6 después del deploy
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+concurrency:
+  group: plataforma-gestor-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci-cd:
+    runs-on: [self-hosted, gestor-ci]
+    timeout-minutes: 90
+    env:
+      INFRA: /home/bryane/infra
+      IMAGE_REPO: bryanarrendon/adminbryandev
+      SONAR_HOST: http://sonarqube:9000
+      DOCKER_CONFIG: /root/.docker
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Metadatos
+        id: meta
+        run: |
+          version="${{ inputs.version || 'v1.2.0' }}"
+          sha="${GITHUB_SHA:0:7}"
+          {
+            printf 'sha=%s\n' "$sha"
+            printf 'version=%s\n' "$version"
+            printf 'api_tag=%s:gestor-api-%s-sha-%s\n' "$IMAGE_REPO" "$version" "$sha"
+            printf 'web_tag=%s:gestor-web-%s-sha-%s\n' "$IMAGE_REPO" "$version" "$sha"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Java 21 y cache Maven
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            Ejercicio5Cliente/pom.xml
+            Ejercicio5MyAPIGestor/pom.xml
+
+      - name: Maven
+        run: |
+          if ! command -v mvn >/dev/null 2>&1; then
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq maven
+          fi
+          mvn -version
+
+      - name: Token Sonar
+        run: |
+          token="$(cat "$INFRA/secrets/sonar_token.txt")"
+          echo "::add-mask::$token"
+          echo "SONAR_TOKEN=$token" >> "$GITHUB_ENV"
+
+      - name: Pruebas unitarias y JaCoCo
+        run: |
+          mvn -B -f Ejercicio5Cliente/pom.xml clean test jacoco:report -Dsurefire.useFile=false
+          mvn -B -f Ejercicio5MyAPIGestor/pom.xml clean test jacoco:report -Dsurefire.useFile=false
+
+      - name: OWASP cliente
+        continue-on-error: true
+        run: |
+          args=(-DautoUpdate=true -DossindexAnalyzerEnabled=false -DfailBuildOnCVSS=9)
+          if [ -n "${{ secrets.NVD_API_KEY }}" ]; then args+=("-DnvdApiKey=${{ secrets.NVD_API_KEY }}"); fi
+          mvn -B -f Ejercicio5Cliente/pom.xml org.owasp:dependency-check-maven:check "${args[@]}"
+
+      - name: OWASP api
+        continue-on-error: true
+        run: |
+          args=(-DautoUpdate=true -DossindexAnalyzerEnabled=false -DfailBuildOnCVSS=9)
+          if [ -n "${{ secrets.NVD_API_KEY }}" ]; then args+=("-DnvdApiKey=${{ secrets.NVD_API_KEY }}"); fi
+          mvn -B -f Ejercicio5MyAPIGestor/pom.xml org.owasp:dependency-check-maven:check "${args[@]}"
+
+      - name: Semgrep cliente
+        run: |
+          docker run --rm -v "$PWD/Ejercicio5Cliente:/src" -w /src --entrypoint semgrep semgrep/semgrep:latest scan --config p/java --exclude target --severity ERROR --error --json --output semgrep-cliente.json .
+
+      - name: Semgrep api
+        run: |
+          docker run --rm -v "$PWD/Ejercicio5MyAPIGestor:/src" -w /src --entrypoint semgrep semgrep/semgrep:latest scan --config p/java --exclude target --severity ERROR --error --json --output semgrep-api.json .
+
+      - name: Sonar cliente
+        run: |
+          mvn -B -f Ejercicio5Cliente/pom.xml org.sonarsource.scanner.maven:sonar-maven-plugin:5.5.0.6356:sonar \
+            -Dsonar.host.url="$SONAR_HOST" \
+            -Dsonar.token="$SONAR_TOKEN" \
+            -Dsonar.projectKey=com.mx.cbtis.cliente \
+            -Dsonar.projectName=Ejercicio5Cliente \
+            -Dsonar.sources=src/main/java \
+            -Dsonar.tests=src/test/java \
+            -Dsonar.java.binaries=target/classes \
+            -Dsonar.junit.reportPaths=target/surefire-reports \
+            -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml \
+            -Dsonar.exclusions='**/target/**,**/*.md,**/*.html,**/*.css,**/*.js'
+
+      - name: Sonar api
+        run: |
+          mvn -B -f Ejercicio5MyAPIGestor/pom.xml org.sonarsource.scanner.maven:sonar-maven-plugin:5.5.0.6356:sonar \
+            -Dsonar.host.url="$SONAR_HOST" \
+            -Dsonar.token="$SONAR_TOKEN" \
+            -Dsonar.projectKey=com.mx.cbtis.gestor \
+            -Dsonar.projectName=Ejercicio5MyAPIGestor \
+            -Dsonar.sources=src/main/java \
+            -Dsonar.tests=src/test/java \
+            -Dsonar.java.binaries=target/classes \
+            -Dsonar.junit.reportPaths=target/surefire-reports \
+            -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml \
+            -Dsonar.exclusions='**/target/**,**/*.md'
+
+      - name: Quality gate
+        run: |
+          for key in com.mx.cbtis.cliente com.mx.cbtis.gestor; do
+            status="PENDING"
+            for _ in $(seq 1 60); do
+            status="$(curl -sS -u "$SONAR_TOKEN:" "$SONAR_HOST/api/qualitygates/project_status?projectKey=$key" | jq -r '.projectStatus.status // "PENDING"')"
+            if [ "$status" = "PASS" ] || [ "$status" = "OK" ]; then break; fi
+            if [ "$status" = "FAIL" ] || [ "$status" = "ERROR" ]; then break; fi
+            sleep 5
+          done
+          printf '%s=%s\n' "$key" "$status"
+          [ "$status" = "PASS" ] || [ "$status" = "OK" ] || exit 1
+          done
+
+      - name: Empaquetar
+        run: |
+          mvn -B -f Ejercicio5Cliente/pom.xml package -DskipTests
+          mvn -B -f Ejercicio5MyAPIGestor/pom.xml package -DskipTests
+
+      - name: Construir imagenes
+        run: |
+          docker build -f Ejercicio5Cliente/Dockerfile -t "${{ steps.meta.outputs.web_tag }}" Ejercicio5Cliente
+          docker build -f Ejercicio5MyAPIGestor/Dockerfile -t "${{ steps.meta.outputs.api_tag }}" Ejercicio5MyAPIGestor
+
+      - name: Publicar imagenes
+        run: |
+          docker push "${{ steps.meta.outputs.web_tag }}"
+          docker push "${{ steps.meta.outputs.api_tag }}"
+          {
+            printf 'api=%s\n' "${{ steps.meta.outputs.api_tag }}"
+            printf 'web=%s\n' "${{ steps.meta.outputs.web_tag }}"
+            docker image inspect "${{ steps.meta.outputs.api_tag }}" --format 'api_digest={{index .RepoDigests 0}}'
+            docker image inspect "${{ steps.meta.outputs.web_tag }}" --format 'web_digest={{index .RepoDigests 0}}'
+          } >> evidencias-pipeline.txt
+
+      - name: Desplegar y verificar
+        run: |
+          "$INFRA/scripts/pipeline-deploy.sh" gestor-api "${{ steps.meta.outputs.api_tag }}" "${{ steps.meta.outputs.sha }}"
+          "$INFRA/scripts/pipeline-deploy.sh" gestor-web "${{ steps.meta.outputs.web_tag }}" "${{ steps.meta.outputs.sha }}"
+          mkdir -p evidencias
+          cp "$INFRA/evidencias/unidad-III/pipeline-${{ steps.meta.outputs.sha }}-gestor-api.txt" evidencias/
+          cp "$INFRA/evidencias/unidad-III/pipeline-${{ steps.meta.outputs.sha }}-gestor-web.txt" evidencias/
+          cp evidencias-pipeline.txt evidencias/
+
+      - name: Prueba de carga
+        if: ${{ inputs.load_test != 'false' }}
+        run: |
+          make -C "$INFRA" load-test
+          cp "$INFRA/tests/load/k6-summary.json" "evidencias/k6-${{ steps.meta.outputs.sha }}.json"
+
+      - name: Evidencias
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidencias-${{ steps.meta.outputs.sha }}
+          path: |
+            evidencias/**
+            Ejercicio5Cliente/target/surefire-reports/**
+            Ejercicio5MyAPIGestor/target/surefire-reports/**
+            Ejercicio5Cliente/target/site/jacoco/jacoco.xml
+            Ejercicio5MyAPIGestor/target/site/jacoco/jacoco.xml
+            Ejercicio5Cliente/target/dependency-check-report.*
+            Ejercicio5MyAPIGestor/target/dependency-check-report.*
+            semgrep-cliente.json
+            semgrep-api.json
+          if-no-files-found: ignore
+
+      - name: Resumen
+        if: always()
+        run: |
+          {
+            printf '## CI/CD plataforma gestor\n\n'
+            printf 'commit: %s\n\n' "$GITHUB_SHA"
+            printf 'API: %s\n\n' "${{ steps.meta.outputs.api_tag }}"
+            printf 'WEB: %s\n\n' "${{ steps.meta.outputs.web_tag }}"
+          } >> "$GITHUB_STEP_SUMMARY"
