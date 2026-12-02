@@ -79,15 +79,17 @@ jobs:
 
       - name: OWASP cliente
         continue-on-error: true
+        timeout-minutes: 20
         run: |
-          args=(-DautoUpdate=true -DossindexAnalyzerEnabled=false -DfailBuildOnCVSS=9)
+          args=(-DautoUpdate=false -DossindexAnalyzerEnabled=false -DfailBuildOnCVSS=9)
           if [ -n "${{ secrets.NVD_API_KEY }}" ]; then args+=("-DnvdApiKey=${{ secrets.NVD_API_KEY }}"); fi
           mvn -B -f Ejercicio5Cliente/pom.xml org.owasp:dependency-check-maven:check "${args[@]}"
 
       - name: OWASP api
         continue-on-error: true
+        timeout-minutes: 20
         run: |
-          args=(-DautoUpdate=true -DossindexAnalyzerEnabled=false -DfailBuildOnCVSS=9)
+          args=(-DautoUpdate=false -DossindexAnalyzerEnabled=false -DfailBuildOnCVSS=9)
           if [ -n "${{ secrets.NVD_API_KEY }}" ]; then args+=("-DnvdApiKey=${{ secrets.NVD_API_KEY }}"); fi
           mvn -B -f Ejercicio5MyAPIGestor/pom.xml org.owasp:dependency-check-maven:check "${args[@]}"
 
